@@ -22,6 +22,7 @@ menu of the PC game, music and sound effects.
 - 60 frames per second game logic; when a frame is too heavy only its drawing is skipped,
   the game never slows down
 - Sleep mode when the lid is closed, *Exit* back to the loader / flashcart menu
+- The bottom screen stays dark; touch it to show (or hide again) the status log
 
 ## Installation
 

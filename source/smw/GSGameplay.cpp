@@ -1123,7 +1123,13 @@ void GameplayState::drawBackLayer()
     g_map->drawPlatforms(0);
 
     eyecandy[0].draw();
+#ifdef __NDS__
+    DS_StickyBegin();
     noncolcontainer.draw();
+    DS_StickyEnd();
+#else
+    noncolcontainer.draw();
+#endif
 
     game_values.gamemode->draw_background();
 
@@ -1151,8 +1157,15 @@ void GameplayState::drawFrontLayer()
 #ifdef _XBOX
     g_map->drawfrontlayer();
 #else
-    if (game_values.toplayer)
+    if (game_values.toplayer) {
+#ifdef __NDS__
+        DS_StickyBegin();
         g_map->drawfrontlayer();
+        DS_StickyEnd();
+#else
+        g_map->drawfrontlayer();
+#endif
+    }
 #endif
     g_map->drawWarpLocks();
 
@@ -1452,6 +1465,15 @@ void LoadMapObjects(bool fPreview)
         }
     }
 
+#ifdef DS_HOST
+    if (getenv("SMW_BLOCKCOUNT")) {
+        int n = 0, nt = 0;
+        for (short x = 0; x < MAPWIDTH; x++)
+            for (short y = 0; y < MAPHEIGHT; y++)
+                if (g_map->blockdata[x][y]) { n++; if (g_map->blockdata[x][y]->getBlockType() == block_throw) nt++; }
+        printf("BLOCKCOUNT %d throw %d\n", n, nt);
+    }
+#endif
     //Scan for throw box objects and add items to them if approprate
     //Add special coins to them for the boxes minigame
     short iCountWeight = 0;

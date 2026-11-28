@@ -80,6 +80,16 @@ extern "C" void SDL_GetRGB(Uint32 p, const SDL_PixelFormat *fmt, Uint8 *r, Uint8
 // ---------------------------------------------------------------------------
 static inline int ceil_div(int a, int b) { return (a + b - 1) / b; }
 
+// Retained blits (see "Retained blits" below): hooks on writes to surfaces
+static bool s_defer_on = false;       // game frame blits being deferred
+static int s_nwatch = 0;              // surfaces used by retained blits
+static void watch_write_slow(const SDL_Surface *s, bool freeing);
+static void kept_reset(int b);
+static inline void watch_write(const SDL_Surface *s)
+{
+    if (s_nwatch || s_defer_on) watch_write_slow(s, false);
+}
+
 // ---------------------------------------------------------------------------
 // Compacting pixel heap.
 // newlib's malloc can't move blocks, and the big image buffers that are loaded
@@ -488,6 +498,7 @@ extern "C" void SDL_FreeSurface(SDL_Surface *s)
     if (!s) return;
     if (--s->refcount > 0) return;
     if (s == DS_GetScreen()) return;
+    if (s_nwatch || s_defer_on) watch_write_slow(s, true);
     if (s == s_mbg_src) { s_mbg_valid = false; s_mbg_src = NULL; }
     buf_release(s->buf);
     reg_remove(s);
@@ -541,6 +552,7 @@ extern "C" int SDL_SetAlpha(SDL_Surface *s, Uint32 flag, Uint8 alpha)
 static void promote_to_s16(SDL_Surface *s)
 {
     if (s->kind != DSK_S8) return;
+    watch_write(s);
     mbg_note_write(s->pixels);
     int pitch = s->pw * 2 + ((s->pw & 1) ? 2 : 0);
     DSPixBuf *nb = buf_new((size_t)pitch * s->ph);
@@ -864,6 +876,7 @@ extern "C" void DS_ScreenSetBuffers(void *a, void *b)
 // Should a VRAM surface ever reach that buffer, single buffering is used.
 static void world_single_buffer(void)
 {
+    kept_reset(0); kept_reset(1);
     s_sbase[0].valid = s_sbase[1].valid = false;
     s_single = true;
     s_render = 0;
@@ -885,6 +898,7 @@ extern "C" void DS_ScreenSetSingleBuffer(bool on)
 {
     if (on == s_world) return;
     s_world = on;
+    kept_reset(0); kept_reset(1);
     s_sbase[0].valid = s_sbase[1].valid = false;
     s_full[0] = s_full[1] = true;
     if (on) {
@@ -948,6 +962,7 @@ static void screen_touch(bool full_opaque_cover)
     s_frame_mode = 2;
     s_full[s_render] = true;
     s_sbase[s_render].valid = false;
+    kept_reset(s_render);
     if (full_opaque_cover) {
         s_cur_bg = NULL;
         return;
@@ -959,9 +974,13 @@ static void screen_touch(bool full_opaque_cover)
     s_cur_bgy = s_disp_bgy;
 }
 
+static bool s_sticky_drawing = false; // drawing a retained blit: kept, not dirty
+static void kept_after_clear(bool game);
+static void watch_blit(SDL_Surface *src, SDL_Surface *dst);
+
 static inline void mark_dirty(int x0, int y0, int x1, int y1)
 {
-    if ((s_frame_mode != 1 && s_frame_mode != 3) || s_full[s_render] || s_static_drawing) return;
+    if ((s_frame_mode != 1 && s_frame_mode != 3) || s_full[s_render] || s_static_drawing || s_sticky_drawing) return;
     int n = s_ndirty[s_render];
     if (n >= MAXDIRTY) { s_full[s_render] = true; return; }
     DRect &r = s_dirty[s_render][n];
@@ -971,7 +990,7 @@ static inline void mark_dirty(int x0, int y0, int x1, int y1)
 
 // Game frame: the map background is shown by the hardware, offset by the
 // screen shake (logical pixels). Must be the first thing drawn in the frame.
-extern "C" bool DS_BeginBackgroundFrame(SDL_Surface *bg, int shakex, int shakey)
+static bool begin_bg_frame(SDL_Surface *bg, int shakex, int shakey, bool game)
 {
     if (s_nodraw) return true; // skipped frame: nothing is drawn
     if (s_frame_mode != 0 || !bg || bg->pw != 256 || bg->ph != 192 || bg->kind != DSK_S16)
@@ -995,6 +1014,7 @@ extern "C" bool DS_BeginBackgroundFrame(SDL_Surface *bg, int shakex, int shakey)
         }
     }
 #endif
+    kept_after_clear(game); // before the dirty list is dropped
     s_ndirty[s_render] = 0;
     s_full[s_render] = false;
     s_frame_mode = 1;
@@ -1003,7 +1023,16 @@ extern "C" bool DS_BeginBackgroundFrame(SDL_Surface *bg, int shakex, int shakey)
     // logical shake -> physical (2/5, rounded towards the pixel centres)
     s_cur_bgx = dst_pix(shakex, 2, 5);
     s_cur_bgy = dst_pix(shakey, 2, 5);
+    s_defer_on = game;
+#ifdef DS_HOST
+    if (getenv("SMW_NODEFER")) s_defer_on = false;
+#endif
     return true;
+}
+
+extern "C" bool DS_BeginBackgroundFrame(SDL_Surface *bg, int shakex, int shakey)
+{
+    return begin_bg_frame(bg, shakex, shakey, true);
 }
 
 // Menus: the (opaque, full screen) backdrop drawn at the start of every menu
@@ -1027,7 +1056,7 @@ extern "C" bool DS_DrawBackdrop(SDL_Surface *src)
         s_mbg_src = src;
         s_mbg_valid = true;
     }
-    return DS_BeginBackgroundFrame(s_mbg_vram, 0, 0);
+    return begin_bg_frame(s_mbg_vram, 0, 0, false);
 }
 
 // A frame based on a large opaque image (the world map): the first thing
@@ -1085,6 +1114,7 @@ extern "C" bool DS_BlitStatic(SDL_Surface *src, SDL_Rect *srcrect, SDL_Rect *dst
     }
     StaticBase nb = {src->pixels, s_static_gen[t], srcrect->x, srcrect->y, srcrect->w, srcrect->h,
                      dstrect->x, dstrect->y, dstrect->w, dstrect->h, true};
+    kept_reset(s_render);
     StaticBase &b = s_sbase[s_render];
     bool same = b.valid && !s_full[s_render] && b.pix == nb.pix && b.gen == nb.gen &&
                 b.sx == nb.sx && b.sy == nb.sy && b.sw == nb.sw && b.sh == nb.sh &&
@@ -1110,8 +1140,16 @@ extern "C" bool DS_BlitStatic(SDL_Surface *src, SDL_Rect *srcrect, SDL_Rect *dst
 
 // End of frame: what to show. Returns false when nothing was drawn (keep the
 // current buffer on screen). Swaps the buffers otherwise.
+static void defer_flush(void);
+#ifdef DS_HOST
+static const char *s_flush_why = "";
+#define FLUSH_WHY(w) (s_flush_why = (w))
+#else
+#define FLUSH_WHY(w) ((void)0)
+#endif
 extern "C" bool DS_ScreenEndFrame(void **shown, SDL_Surface **bg, int *bgx, int *bgy)
 {
+    if (s_defer_on) { FLUSH_WHY("end"); defer_flush(); }
     if (s_frame_mode == 0) return false;
     *shown = s_fb[s_render];
     *bg = s_cur_bg;
@@ -1347,6 +1385,7 @@ ITCM_CODE static void mapped_blit(SDL_Surface *src, int sx, int sy, int sw, int 
                         int cx0, int cy0, int cx1, int cy1)
 {
     if (sw <= 0 || sh <= 0 || dw <= 0 || dh <= 0) return;
+    if (s_nwatch || s_defer_on) watch_blit(src, dst);
     mbg_note_write(dst->pixels);
     shade_note_write(dst->pixels);
     static_note_write(dst->pixels);
@@ -1394,6 +1433,13 @@ ITCM_CODE static void mapped_blit(SDL_Surface *src, int sx, int sy, int sw, int 
     if (span > MAXSPAN) span = MAXSPAN;
     if (to_screen) mark_dirty(jx0, jy0, jx0 + span, jy1);
 #ifdef DS_HOST
+    {
+        extern int g_ds_frames;
+        static int s_blitlog = getenv("SMW_BLITLOG") ? atoi(getenv("SMW_BLITLOG")) : -1;
+        if (to_screen && g_ds_frames == s_blitlog)
+            fprintf(stderr, "BLIT src %dx%d kind %d a %d k %d  s %d,%d %dx%d -> %d,%d  phys %d,%d-%d,%d%s\n", src->w, src->h, src->kind, src->alpha, src->colorkeyed,
+                    sx, sy, sw, sh, dx, dy, jx0, jy0, jx0 + span, jy1, s_sticky_drawing ? " sticky" : "");
+    }
     {
         extern unsigned g_stat_px_screen, g_stat_px_other, g_stat_blits;
         if (to_screen) g_stat_px_screen += span * (jy1 - jy0); else g_stat_px_other += span * (jy1 - jy0);
@@ -1740,6 +1786,331 @@ ITCM_CODE static void mapped_blit(SDL_Surface *src, int sx, int sy, int sw, int 
     }
 }
 
+// ---------------------------------------------------------------------------
+// Retained blits (game frames).
+// The map blocks are drawn every frame, mostly at the same place with the
+// same image. Each overlay buffer remembers the blocks it holds ("kept"
+// blits). A block drawn again identically into a buffer that still holds it,
+// with nothing drawn over or under it since, is neither cleared nor drawn.
+// Everything drawn in a game frame is deferred to the end of the frame, so
+// that the kept areas that changed can be cleared before anything is drawn
+// there; the rest is then drawn in the original order. The blits between
+// DS_StickyBegin and DS_StickyEnd (map blocks, front layer) can be kept. Only blits that don't read the screen (no blending) are
+// kept. Any other access to the screen, or a write to an image used by a
+// deferred or kept blit, first draws what is deferred.
+// ---------------------------------------------------------------------------
+struct DeferOp {
+    SDL_Surface *src;
+    const void *skey;       // surface pixel buffer (srckey)
+    Uint32 key;             // colour key at the time of the blit
+    Sint16 sx, sy, w, h, dx, dy, cx0, cy0, cx1, cy1;
+    DRect r;                // screen pixels written
+    Uint8 alpha, keyed, sticky;
+    Sint16 match;           // kept entry reused (not drawn), -1: draw
+};
+struct KeptBlit {
+    SDL_Surface *src;
+    const void *skey;
+    Uint32 key;
+    Sint16 sx, sy, w, h, dx, dy;
+    DRect r;
+    Uint8 keyed, valid, used;
+};
+#define MAXDEFER 256
+#define MAXKEPT 160
+#define MAXWATCH 16
+#define MAXPEND 64
+static DeferOp s_defer[MAXDEFER];
+static int s_ndefer = 0;
+static KeptBlit s_kept[2][MAXKEPT];
+static int s_nkept[2] = {0, 0};
+static DRect s_crect[MAXKEPT + MAXDEFER];  // kept areas to clear
+static int s_kwalk = 0;                    // next kept entry expected
+static int s_nsticky = 0;
+static bool s_sticky_mark = false;         // blits now are blocks (DS_StickyBegin)
+static bool s_replaying = false;
+static const void *s_watch[MAXWATCH];      // images of the kept blits
+static const void *s_pend[MAXPEND];        // images of the deferred blits
+static int s_npend = 0, s_lastpend = 0;
+
+static inline const void *srckey(const SDL_Surface *s) { return s->buf ? (const void *)s->buf : s->pixels; }
+
+static void kept_invalidate(const void *k)
+{
+    for (int b = 0; b < 2; b++)
+        for (int i = 0; i < s_nkept[b]; i++)
+            if (s_kept[b][i].skey == k) s_kept[b][i].valid = 0;
+}
+
+static void watch_rebuild(void)
+{
+    s_nwatch = 0;
+    for (int b = 0; b < 2; b++)
+        for (int i = 0; i < s_nkept[b]; i++) {
+            const void *k = s_kept[b][i].skey;
+            int j = 0;
+            while (j < s_nwatch && s_watch[j] != k) j++;
+            if (j == s_nwatch && s_nwatch < MAXWATCH) s_watch[s_nwatch++] = k;
+        }
+}
+
+static void kept_reset(int b)
+{
+    s_nkept[b] = 0;
+    watch_rebuild();
+}
+
+// coarse 16x16 pixel cell map of the screen (12 rows of 16 bits)
+static inline Uint16 cell_bits(const DRect &r) { return (Uint16)((0xffffu << (r.x0 >> 4)) & (0xffffu >> (15 - ((r.x1 - 1) >> 4)))); }
+static inline void grid_add(Uint16 *g, const DRect &r)
+{
+    Uint16 m = cell_bits(r);
+    for (int y = r.y0 >> 4; y <= (r.y1 - 1) >> 4; y++) g[y] |= m;
+}
+static inline bool grid_hit(const Uint16 *g, const DRect &r)
+{
+    Uint16 m = cell_bits(r);
+    for (int y = r.y0 >> 4; y <= (r.y1 - 1) >> 4; y++) if (g[y] & m) return true;
+    return false;
+}
+static inline bool rect_overlap(const DRect &a, const DRect &b)
+{
+    return a.x0 < b.x1 && b.x0 < a.x1 && a.y0 < b.y1 && b.y0 < a.y1;
+}
+
+// Start of a frame in buffer s_render, after the areas drawn last time in it
+// were cleared: the kept blits partly cleared are no longer intact. Other
+// frames (menus) don't keep anything: the kept areas are cleared.
+static void kept_after_clear(bool game)
+{
+    int b = s_render;
+    KeptBlit *K = s_kept[b];
+    int n = s_nkept[b];
+    if (s_full[b] || !game) {
+        if (!s_full[b])
+            for (int i = 0; i < n; i++) fb_clear_rect(s_fb[b], K[i].r.x0, K[i].r.y0, K[i].r.x1, K[i].r.y1);
+        if (n) kept_reset(b);
+    } else if (n) {
+        Uint16 g[12] = {0};
+        int nd = s_ndirty[b];
+        for (int i = 0; i < nd; i++) grid_add(g, s_dirty[b][i]);
+        for (int k = 0; k < n; k++) {
+            K[k].used = 0;
+            if (!K[k].valid || !grid_hit(g, K[k].r)) continue;
+            for (int i = 0; i < nd; i++)
+                if (rect_overlap(K[k].r, s_dirty[b][i])) {
+#ifdef DS_HOST
+                    if (getenv("SMW_KEEPLOG2")) fprintf(stderr, "INV block %d,%d by %d,%d-%d,%d\n", K[k].r.x0, K[k].r.y0, s_dirty[b][i].x0, s_dirty[b][i].y0, s_dirty[b][i].x1, s_dirty[b][i].y1);
+#endif
+                    K[k].valid = 0; break; }
+        }
+    }
+    s_ndefer = 0;
+    s_npend = 0;
+    s_nsticky = 0;
+    s_kwalk = 0;
+}
+
+// screen pixels written by a blit (exactly as mapped_blit computes them)
+static bool blit_rect(int dx, int dy, int w, int h, int cx0, int cy0, int cx1, int cy1, DRect *r)
+{
+    SDL_Surface *dst = g_screen;
+    int lx0 = dx > cx0 ? dx : cx0, lx1 = (dx + w) < cx1 ? (dx + w) : cx1;
+    int ly0 = dy > cy0 ? dy : cy0, ly1 = (dy + h) < cy1 ? (dy + h) : cy1;
+    if (lx0 >= lx1 || ly0 >= ly1) return false;
+    int jx0 = dst_pix(lx0, dst->xnum, dst->xden), jx1 = dst_pix(lx1, dst->xnum, dst->xden);
+    int jy0 = dst_pix(ly0, dst->ynum, dst->yden), jy1 = dst_pix(ly1, dst->ynum, dst->yden);
+    if (jx0 < 0) jx0 = 0;
+    if (jy0 < 0) jy0 = 0;
+    if (jx1 > dst->pw) jx1 = dst->pw;
+    if (jy1 > dst->ph) jy1 = dst->ph;
+    if (jx0 >= jx1 || jy0 >= jy1) return false;
+    int span = jx1 - jx0;
+    if (span > MAXSPAN) span = MAXSPAN;
+    r->x0 = (Sint16)jx0; r->y0 = (Sint16)jy0; r->x1 = (Sint16)(jx0 + span); r->y1 = (Sint16)jy1;
+    return true;
+}
+
+// A screen blit during a deferred frame. Returns false when it must be drawn
+// now instead (what was deferred has then been drawn).
+static bool defer_record(SDL_Surface *src, int sx, int sy, int w, int h, int dx, int dy,
+                         int cx0, int cy0, int cx1, int cy1)
+{
+    if (s_ndefer >= MAXDEFER || src == g_screen) { FLUSH_WHY(src == g_screen ? "read screen" : "full"); defer_flush(); return false; }
+    DeferOp &o = s_defer[s_ndefer];
+    if (!blit_rect(dx, dy, w, h, cx0, cy0, cx1, cy1, &o.r)) return true; // nothing to draw
+    const void *k = srckey(src);
+    if (s_lastpend >= s_npend || s_pend[s_lastpend] != k) {
+        int j = 0;
+        while (j < s_npend && s_pend[j] != k) j++;
+        if (j == s_npend) {
+            if (s_npend >= MAXPEND) { FLUSH_WHY("images"); defer_flush(); return false; }
+            s_pend[s_npend++] = k;
+        }
+        s_lastpend = j;
+    }
+    int j;
+    o.src = src; o.skey = k; o.key = src->key;
+    o.sx = (Sint16)sx; o.sy = (Sint16)sy; o.w = (Sint16)w; o.h = (Sint16)h; o.dx = (Sint16)dx; o.dy = (Sint16)dy;
+    o.cx0 = (Sint16)cx0; o.cy0 = (Sint16)cy0; o.cx1 = (Sint16)cx1; o.cy1 = (Sint16)cy1;
+    o.alpha = src->alpha; o.keyed = (Uint8)(src->colorkeyed != 0);
+    o.match = -1;
+    // kept only when it doesn't read the screen and its image can be watched
+    o.sticky = s_sticky_mark && src->alpha >= 250 && s_nsticky < MAXKEPT;
+    if (o.sticky) {
+        j = 0;
+        while (j < s_nwatch && s_watch[j] != k) j++;
+        if (j == s_nwatch) {
+            if (s_nwatch < MAXWATCH) s_watch[s_nwatch++] = k;
+            else o.sticky = 0;
+        }
+    }
+    if (o.sticky) {
+        s_nsticky++;
+        // same blit kept in this buffer? (same order as last time: look a
+        // few entries ahead of the previous match)
+        KeptBlit *K = s_kept[s_render];
+        int n = s_nkept[s_render];
+        for (int i = s_kwalk; i < n && i < s_kwalk + 8; i++) {
+            KeptBlit &e = K[i];
+            if (e.src == src && e.skey == k && e.sx == o.sx && e.sy == o.sy && e.w == o.w && e.h == o.h &&
+                e.dx == o.dx && e.dy == o.dy && e.keyed == o.keyed && (!o.keyed || e.key == o.key) &&
+                e.r.x0 == o.r.x0 && e.r.y0 == o.r.y0 && e.r.x1 == o.r.x1 && e.r.y1 == o.r.y1 &&
+                e.valid && !e.used) {
+                e.used = 1;
+                o.match = (Sint16)i;
+                s_kwalk = i + 1;
+                break;
+            }
+        }
+    }
+    s_ndefer++;
+    return true;
+}
+
+// Draw what was deferred: clear the kept areas that are not reused, then draw
+// everything not reused, in order.
+static void defer_flush(void)
+{
+    if (!s_defer_on) return;
+    s_defer_on = false;
+    int b = s_render;
+    KeptBlit *K = s_kept[b];
+    int nk = s_nkept[b];
+    int nd = s_ndefer;
+    Uint16 g[12] = {0};
+    int nc = 0;
+    for (int k = 0; k < nk; k++)
+        if (!K[k].valid || !K[k].used) { s_crect[nc++] = K[k].r; grid_add(g, K[k].r); }
+    for (int i = 0; i < nd; i++)
+        if (s_defer[i].match < 0) grid_add(g, s_defer[i].r);
+    // a reused blit touching anything cleared or drawn is drawn again
+    for (bool changed = true; changed; ) {
+        changed = false;
+        for (int i = 0; i < nd; i++) {
+            DeferOp &o = s_defer[i];
+            if (o.match < 0 || !grid_hit(g, o.r)) continue;
+            bool hit = false;
+            for (int c = 0; c < nc && !hit; c++) hit = rect_overlap(o.r, s_crect[c]);
+            for (int j = 0; j < nd && !hit; j++) hit = s_defer[j].match < 0 && rect_overlap(o.r, s_defer[j].r);
+            if (!hit) continue;
+            o.match = -1;
+            s_crect[nc++] = o.r;
+            grid_add(g, o.r);
+            changed = true;
+        }
+    }
+#ifdef DS_HOST
+    if (getenv("SMW_KEEPLOG")) {
+        int ret = 0, st = 0;
+        for (int i = 0; i < nd; i++) { if (s_defer[i].sticky) st++; if (s_defer[i].match >= 0) ret++; }
+        int inv = 0;
+        for (int k = 0; k < nk; k++) if (!K[k].valid) inv++;
+        fprintf(stderr, "KEEP buf %d ops %d sticky %d kept %d reused %d invalid %d clear %d why %s\n", b, nd, st, nk, ret, inv, nc, s_flush_why);
+    }
+#endif
+    Uint16 *fb = s_fb[b];
+    for (int c = 0; c < nc; c++) fb_clear_rect(fb, s_crect[c].x0, s_crect[c].y0, s_crect[c].x1, s_crect[c].y1);
+#ifdef DS_HOST
+    {
+        extern unsigned g_stat_px_clear;
+        for (int c = 0; c < nc; c++) g_stat_px_clear += (s_crect[c].x1 - s_crect[c].x0) * (s_crect[c].y1 - s_crect[c].y0);
+    }
+#endif
+    int nn = 0;
+    s_replaying = true;
+    for (int i = 0; i < nd; i++) {
+        DeferOp &o = s_defer[i];
+        if (o.match < 0) {
+            SDL_Surface *src = o.src;
+            Uint8 alpha = src->alpha;
+            int keyed = src->colorkeyed;
+            Uint32 key = src->key;
+            src->alpha = o.alpha; src->colorkeyed = o.keyed; src->key = o.key;
+            s_sticky_drawing = o.sticky;
+            mapped_blit(src, o.sx, o.sy, o.w, o.h, g_screen, o.dx, o.dy, o.w, o.h, o.cx0, o.cy0, o.cx1, o.cy1);
+            s_sticky_drawing = false;
+            src->alpha = alpha; src->colorkeyed = keyed; src->key = key;
+        }
+        if (o.sticky) {
+            KeptBlit &e = K[nn++];
+            e.src = o.src; e.skey = o.skey; e.key = o.key;
+            e.sx = o.sx; e.sy = o.sy; e.w = o.w; e.h = o.h; e.dx = o.dx; e.dy = o.dy;
+            e.r = o.r; e.keyed = o.keyed; e.valid = 1; e.used = 0;
+        }
+    }
+    s_replaying = false;
+    s_nkept[b] = nn;
+    s_ndefer = 0;
+    s_npend = 0;
+    watch_rebuild();
+}
+
+// a blit about to read src and write dst
+static void watch_blit(SDL_Surface *src, SDL_Surface *dst)
+{
+    if (s_replaying) return;
+    if (s_defer_on && (dst == g_screen || src == g_screen)) { FLUSH_WHY("other screen blit"); defer_flush(); }
+    if (dst != g_screen) watch_write_slow(dst, false);
+}
+
+// s is about to be written or freed
+static void watch_write_slow(const SDL_Surface *s, bool freeing)
+{
+    if (s_replaying) return;
+    if (s == g_screen) {
+        if (s_defer_on) { FLUSH_WHY(freeing ? "free screen" : "fill screen"); defer_flush(); }
+        return;
+    }
+    const void *k = srckey(s);
+    if (s_defer_on) {
+        bool hit = s_cur_bg && srckey(s_cur_bg) == k; // read by deferred blends
+        for (int i = 0; i < s_npend && !hit; i++) hit = s_pend[i] == k;
+        if (hit) { FLUSH_WHY(freeing ? "free image" : "write image"); defer_flush(); }
+    }
+    // changed or freed (its address may be reused): the kept blits are no
+    // longer trusted; their areas are cleared and drawn again (invalid
+    // entries never match)
+    for (int i = 0; i < s_nwatch; i++)
+        if (s_watch[i] == k) {
+#ifdef DS_HOST
+            if (getenv("SMW_KEEPLOG")) fprintf(stderr, "KEEP invalidate (%s) %dx%d\n", freeing ? "free" : "write", s->w, s->h);
+#endif
+            kept_invalidate(k);
+            return;
+        }
+    (void)freeing;
+}
+
+extern "C" void DS_StickyBegin(void) { s_sticky_mark = true; }
+extern "C" void DS_StickyEnd(void)
+{
+    s_sticky_mark = false;
+#ifdef DS_HOST
+    if (getenv("SMW_KEEPLOG")) fprintf(stderr, "KEEPEND defer %d sticky %d on %d\n", s_ndefer, s_nsticky, (int)s_defer_on);
+#endif
+}
+
 extern "C" int SDL_UpperBlit(SDL_Surface *src, SDL_Rect *srcrect, SDL_Surface *dst, SDL_Rect *dstrect)
 {
     if (!src || !dst) { SDL_SetError("blit: null surface"); return -1; }
@@ -1771,7 +2142,8 @@ extern "C" int SDL_UpperBlit(SDL_Surface *src, SDL_Rect *srcrect, SDL_Surface *d
         return 0;
     }
 
-    mapped_blit(src, sx + ox, sy + oy, fw, fh, dst, dx + ox, dy + oy, fw, fh, cx0, cy0, cx1, cy1);
+    if (!(s_defer_on && dst == g_screen && defer_record(src, sx + ox, sy + oy, fw, fh, dx + ox, dy + oy, cx0, cy0, cx1, cy1)))
+        mapped_blit(src, sx + ox, sy + oy, fw, fh, dst, dx + ox, dy + oy, fw, fh, cx0, cy0, cx1, cy1);
 
     if (dstrect) {
         dstrect->x = (Sint16)(dx + ox); dstrect->y = (Sint16)(dy + oy);
@@ -1799,6 +2171,7 @@ extern "C" int SDL_FillRect(SDL_Surface *dst, SDL_Rect *r, Uint32 color)
 {
     if (!dst) return -1;
     if (s_nodraw && dst == g_screen) return 0;
+    watch_write(dst);
     mbg_note_write(dst->pixels);
     shade_note_write(dst->pixels);
     static_note_write(dst->pixels);

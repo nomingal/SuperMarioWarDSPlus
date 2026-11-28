@@ -3,6 +3,7 @@
 // script lines:
 //   run N              run N frames
 //   press KEYS N       hold keys (e.g. A+RIGHT) for N frames, then release
+//   touch X,Y N        touch the bottom screen at X,Y for N frames
 //   shot FILE.ppm      save the current frame (both screens)
 //   audio FILE.raw     start dumping audio to file
 #include <dlfcn.h>
@@ -46,6 +47,8 @@ static bool env(unsigned cmd, void *data)
         if (!strcmp(v->key, "desmume_screens_layout")) { v->value = "top/bottom"; return true; }
         if (!strcmp(v->key, "desmume_cpu_mode")) { v->value = "interpreter"; return true; }
         if (!strcmp(v->key, "desmume_load_to_memory")) { v->value = "disabled"; return true; }
+        if (!strcmp(v->key, "desmume_pointer_mouse")) { v->value = "enable"; return true; }
+        if (!strcmp(v->key, "desmume_pointer_type")) { v->value = "touch"; return true; }
         return false;
     }
     case 17: *(bool *)data = false; return true;                 // VARIABLE_UPDATE
@@ -68,8 +71,15 @@ static void video(const void *data, unsigned w, unsigned h, size_t pitch)
 static void audio1(int16_t l, int16_t r) { if (audiof) { int16_t s[2] = {l, r}; fwrite(s, 4, 1, audiof); } }
 static size_t audiob(const int16_t *d, size_t frames) { if (audiof) fwrite(d, 4, frames, audiof); return frames; }
 static void poll(void) {}
+static int touching = 0, touch_x = 0, touch_y = 0; // bottom screen pixels
 static int16_t input(unsigned port, unsigned device, unsigned index, unsigned id)
 {
+    if (port == 0 && device == 6) { // RETRO_DEVICE_POINTER, whole frame -0x7fff..0x7fff
+        if (id == 2) return touching;
+        if (id == 0) return (int16_t)((touch_x * 2 + 1) * 0x7fff / 256 - 0x7fff);
+        if (id == 1) return (int16_t)(((192 + touch_y) * 2 + 1) * 0x7fff / 384 - 0x7fff);
+        return 0;
+    }
     if (port != 0 || device != 1) return 0;
     return (held >> id) & 1;
 }
@@ -154,6 +164,11 @@ int main(int argc, char **argv)
             held = 0;
         } else if (!strcmp(cmd, "hold")) {
             held = parse_keys(a);
+        } else if (!strcmp(cmd, "touch")) {   // touch X,Y N (bottom screen)
+            sscanf(a, "%d,%d", &touch_x, &touch_y);
+            touching = 1;
+            for (int i = 0; i < n; i++, frame++) retro_run();
+            touching = 0;
         } else if (!strcmp(cmd, "release")) {
             held = 0;
         } else if (!strcmp(cmd, "shot")) {

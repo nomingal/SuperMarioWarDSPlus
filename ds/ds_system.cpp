@@ -67,8 +67,11 @@ extern "C" size_t DS_FreeMem(void)
     return untouched + mi.fordblks;
 }
 
+static void sub_screen_show(bool on);
+
 extern "C" void DS_ReportOOM(int bytes)
 {
+    sub_screen_show(true);
     iprintf("\x1b[31mOOM %d bytes (free %d)\x1b[39m\n", bytes, (int)DS_FreeMem());
 }
 
@@ -85,6 +88,23 @@ extern "C" void DS_Status(const char *fmt, ...)
 // ---------------------------------------------------------------------------
 static bool s_inited = false;
 
+// The bottom screen holds the log console. It stays dark (master brightness
+// faded to black: the backlight itself is controlled by the ARM7) until it is
+// touched; touching it again darkens it. Errors light it up.
+static bool s_sub_shown = false;
+static void sub_screen_show(bool on)
+{
+    s_sub_shown = on;
+    REG_MASTER_BRIGHT_SUB = on ? 0 : (2 << 14) | 16; // mode 2 (darken), factor 16: black
+}
+
+// leaving the game: the loader gets the bottom screen back as it was
+static void ds_exit(void)
+{
+    REG_MASTER_BRIGHT_SUB = 0;
+    _exit(0); // no global destructors (nothing is left to save)
+}
+
 extern "C" int SDL_Init(Uint32)
 {
     if (s_inited) return 0;
@@ -94,6 +114,7 @@ extern "C" int SDL_Init(Uint32)
     vramSetBankH(VRAM_H_SUB_BG);
     // bank H is 32K: font tiles at 0, map at 16K
     consoleInit(NULL, 0, BgType_Text4bpp, BgSize_T_256x256, 8, 0, false, true);
+    sub_screen_show(false);
     // (no watchdog: printing from IRQ context is not safe while the game prints)
     return 0;
 }
@@ -211,6 +232,7 @@ static void poll_buttons(void)
     u32 down = held & ~s_prevkeys;
     u32 up = s_prevkeys & ~held;
     s_prevkeys = held;
+    if (down & KEY_TOUCH) sub_screen_show(!s_sub_shown); // logs on / off
     for (unsigned i = 0; i < sizeof(s_map) / sizeof(s_map[0]); i++) {
         if (down & s_map[i].mask) push_key(SDL_KEYDOWN, s_map[i].sym);
         if (up & s_map[i].mask) push_key(SDL_KEYUP, s_map[i].sym);
@@ -230,7 +252,7 @@ extern "C" int SDL_WaitEvent(SDL_Event *event)
     while (s_qhead == s_qtail) {
         // (the controls menu waits here for the key to assign)
         if (!pmMainLoop())
-            _exit(0);
+            ds_exit();
         swiWaitForVBlank();
         poll_buttons();
     }
@@ -291,7 +313,7 @@ extern "C" void DS_ExitToLoader(void)
 {
     Mix_HaltMusic();
     Mix_HaltChannel(-1);
-    _exit(0); // no global destructors (the options are already saved)
+    ds_exit(); // no global destructors (the options are already saved)
 }
 
 extern "C" void DS_Present(SDL_Surface *screen)
@@ -300,7 +322,7 @@ extern "C" void DS_Present(SDL_Surface *screen)
     // wakeup, the frame skipper then resyncs as after a long load) and asks
     // the app to quit on a power button press (DSi) or a reset request
     if (!pmMainLoop())
-        _exit(0); // no global destructors: nothing is left to save
+        ds_exit(); // no global destructors: nothing is left to save
     Uint32 before = SDL_GetTicks();
     s_busy += before - s_lastframe_ticks;
     void *shown = NULL;
@@ -510,19 +532,34 @@ extern int smw_main(int argc, char *argv[]);
 
 static void ds_out_of_memory(void)
 {
+    sub_screen_show(true);
     iprintf("\x1b[31m\nOUT OF MEMORY (new)\nfree %d bytes\x1b[39m\n", (int)DS_FreeMem());
     while (1) swiWaitForVBlank();
 }
 
 static void ds_terminate(void)
 {
+    sub_screen_show(true);
     iprintf("\x1b[31m\nFATAL: uncaught C++ exception\nfree %d bytes\x1b[39m\n", (int)DS_FreeMem());
     while (1) swiWaitForVBlank();
+}
+
+// crash dump (libnds, on the bottom screen): light the screen up first
+static ExcptHandler s_default_excpt = NULL;
+static void ds_exception(ExcptContext *ctx, unsigned flags)
+{
+    REG_MASTER_BRIGHT_SUB = 0;
+    if (s_default_excpt) s_default_excpt(ctx, flags);
 }
 
 int main(int argc, char *argv[])
 {
     defaultExceptionHandler();
+    {
+        extern ExcptHandler g_excptHandler;
+        s_default_excpt = g_excptHandler;
+        setExceptionHandler(ds_exception);
+    }
     std::set_new_handler(ds_out_of_memory);
     std::set_terminate(ds_terminate);
     SDL_Init(0);
@@ -530,6 +567,7 @@ int main(int argc, char *argv[])
     // the SD card first: NitroFS may need it to open the .nds (argv[0])
     s_fat_ok = fatInitDefault();
     if (!init_nitrofs()) {
+        sub_screen_show(true);
         iprintf("\x1b[31mGame data (NitroFS) not found!\x1b[39m\n");
         iprintf("Keep the .nds on the SD card\nand start it from the\nflashcart menu.\n");
         while (pmMainLoop()) swiWaitForVBlank();
@@ -546,5 +584,7 @@ int main(int argc, char *argv[])
     static char arg0[] = "smw";
     static char arg1[] = "nitro:/";
     char *args[] = {arg0, arg1, NULL};
-    return smw_main(2, args);
+    int r = smw_main(2, args);
+    REG_MASTER_BRIGHT_SUB = 0;
+    return r;
 }

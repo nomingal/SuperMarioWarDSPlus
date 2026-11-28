@@ -25,6 +25,8 @@ void DS_ShowBuffer(void *fb); // platform: display fb now, background layer off
 bool DS_BeginBackgroundFrame(SDL_Surface *bg, int shakex, int shakey);
 bool DS_DrawBackdrop(SDL_Surface *src);   // menus: backdrop on the hardware layer
 bool DS_BlitStatic(SDL_Surface *src, SDL_Rect *srcrect, SDL_Rect *dstrect); // world map base
+void DS_StickyBegin(void);                // game: the map blocks follow (kept between frames)
+void DS_StickyEnd(void);
 void DS_ExitToLoader(void);               // main menu Exit (does not return on the DS)
 bool DS_ScreenEndFrame(void **shown, SDL_Surface **bg, int *bgx, int *bgy);
 void DS_InitTilesetSlots(void);

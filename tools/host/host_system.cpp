@@ -265,6 +265,32 @@ extern "C" void DS_Present(SDL_Surface *screen)
             s_shown = (Uint16 *)shown; s_shown_bg = bg; s_shown_bgx = bgx; s_shown_bgy = bgy;
         }
     }
+    // SMW_HASHLOG: hash of every shown frame (pixel identity checks)
+    {
+        static FILE *hlog = getenv("SMW_HASHLOG") ? fopen(getenv("SMW_HASHLOG"), "w") : NULL;
+        if (hlog) {
+            Uint32 h = 2166136261u;
+            for (int y = 0; y < 192; y++) {
+                Uint16 *row = s_shown ? s_shown + y * 256 : (Uint16 *)((Uint8 *)screen->pixels + y * screen->pitch);
+                for (int x = 0; x < 256; x++) {
+                    Uint16 p = row[x];
+                    if (!(p & 0x8000)) {
+                        int bx = x - s_shown_bgx, by = y - s_shown_bgy;
+                        p = 0;
+                        if (s_shown_bg && bx >= 0 && bx < 256 && by >= 0 && by < 192)
+                            p = ((Uint16 *)((Uint8 *)s_shown_bg->pixels + by * s_shown_bg->pitch))[bx];
+                    }
+                    p &= 0x7fff;
+                    h = (h ^ p) * 16777619u;
+                }
+            }
+            fprintf(hlog, "%d %08x\n", g_ds_frames, h);
+            if (getenv("SMW_HASHSHOT") && atoi(getenv("SMW_HASHSHOT")) == g_ds_frames) {
+                char fn[512]; snprintf(fn, sizeof fn, "%s.f%d.ppm", getenv("SMW_HASHLOG"), g_ds_frames);
+                save_shot(screen, fn);
+            }
+        }
+    }
     g_ds_frames++;
     size_t u = heap_used();
     if (u > s_peak) {
