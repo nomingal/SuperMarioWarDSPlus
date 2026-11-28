@@ -1,0 +1,9 @@
+build/
+out/
+nitrofiles/
+*.elf
+*.nds
+tools/retrohost
+tools/host/obj*/
+tools/host/smwhost*
+__pycache__/
