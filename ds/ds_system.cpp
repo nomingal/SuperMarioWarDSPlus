@@ -7,6 +7,7 @@
 #include <unistd.h>
 #include <sys/stat.h>
 #include <dirent.h>
+#include <sys/iosupport.h>
 #include "SDL.h"
 #include "SDL_image.h"
 #include "SDL_mixer.h"
@@ -474,6 +475,16 @@ static bool has_nds_ext(const char *n)
     return l > 4 && n[l - 4] == '.' && (n[l - 3] | 32) == 'n' && (n[l - 2] | 32) == 'd' && (n[l - 1] | 32) == 's';
 }
 
+// Is the device of a path ("fat:/", "sd:/") mounted? newlib's mkdir/opendir
+// on a device that doesn't exist dereference a null pointer.
+static bool device_mounted(const char *path)
+{
+    int d = FindDevice(path);
+    if (d < 0) return false;
+    const devoptab_t *t = devoptab_list[d];
+    return t && t->open_r && t->mkdir_r && t->diropen_r;
+}
+
 // depth limited search for the running .nds
 static bool find_own_rom(const char *dir, int depth)
 {
@@ -504,24 +515,39 @@ static bool find_own_rom(const char *dir, int depth)
 static bool init_nitrofs(void)
 {
     if (nitroFSInit(NULL)) return true;
-    if (!s_fat_ok) return false;
     iprintf("searching the SD card for the game data...\n");
-    if (find_own_rom("fat:/", 3)) return true;
+    // fat: flashcart (or the DS mode SD), sd: the DSi's own SD card slot
+    if ((device_mounted("fat:/") && find_own_rom("fat:/", 3)) ||
+        (device_mounted("sd:/") && find_own_rom("sd:/", 3)))
+        return true;
     // the loader left no usable header: take the first copy of the game
     return s_other_rom[0] && mount_rom_file(s_other_rom, 1);
 }
 
+// settings go to /data/smwds/ on the first writable card: the flashcart's
+// (fat:, also the SD card of a DSi running in DS mode) or the DSi's own SD
+// card slot (sd:, DSi mode: TWiLight Menu++, Unlaunch...)
+static bool try_save_dir(const char *root, const char *home)
+{
+    if (!device_mounted(root)) return false;
+    char p[64];
+    snprintf(p, sizeof p, "%sdata", root);
+    mkdir(p, 0775);
+    snprintf(p, sizeof p, "%sdata/smwds", root);
+    mkdir(p, 0775);
+    snprintf(p, sizeof p, "%s.probe", home);
+    FILE *f = fopen(p, "wb");
+    if (!f) return false;
+    fclose(f);
+    s_home = home;
+    return true;
+}
+
 static void init_save_dir(void)
 {
-    if (s_fat_ok) {
-        mkdir("fat:/data", 0775);
-        mkdir("fat:/data/smwds", 0775);
-        FILE *f = fopen("fat:/data/smwds/.probe", "wb");
-        if (f) {
-            fclose(f);
-            s_home = "fat:/data/smwds/";
-        }
-    }
+    // (each one that is mounted: fatInitDefault's result doesn't say which)
+    if (!try_save_dir("fat:/", "fat:/data/smwds/"))
+        try_save_dir("sd:/", "sd:/data/smwds/");
     iprintf("saves: %s\n", s_home);
 }
 
